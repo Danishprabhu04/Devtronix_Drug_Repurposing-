@@ -1,0 +1,201 @@
+{
+  "Comment": "DrugTrace Multi-Agent Drug Repurposing Pipeline",
+  "StartAt": "ZerothAgent",
+  "States": {
+    "ZerothAgent": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-zeroth",
+      "Comment": "Normalize disease query to UMLS/MeSH identifiers",
+      "TimeoutSeconds": 60,
+      "HeartbeatSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed", "Lambda.ServiceException"],
+          "IntervalSeconds": 3,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PipelineFailed",
+          "ResultPath": "$.error"
+        }
+      ],
+      "ResultPath": "$.zeroth_result",
+      "Next": "KGAgent"
+    },
+
+    "KGAgent": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-kg",
+      "Comment": "Query Neptune knowledge graph for drug-target-disease relationships",
+      "TimeoutSeconds": 120,
+      "HeartbeatSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PipelineFailed",
+          "ResultPath": "$.error"
+        }
+      ],
+      "ResultPath": "$.kg_result",
+      "Next": "ParallelAgents"
+    },
+
+    "ParallelAgents": {
+      "Type": "Parallel",
+      "Comment": "Run Literature, Contradiction, and Regulatory agents in parallel",
+      "Branches": [
+        {
+          "StartAt": "LiteratureAgent",
+          "States": {
+            "LiteratureAgent": {
+              "Type": "Task",
+              "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-literature",
+              "Comment": "Search OpenSearch for drug-disease literature",
+              "TimeoutSeconds": 90,
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 3,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "ContradictionAgent",
+          "States": {
+            "ContradictionAgent": {
+              "Type": "Task",
+              "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-contradiction",
+              "Comment": "Check safety signals and contraindications via Bedrock + Guardrails",
+              "TimeoutSeconds": 60,
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 3,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "RegulatoryAgent",
+          "States": {
+            "RegulatoryAgent": {
+              "Type": "Task",
+              "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-regulatory",
+              "Comment": "Query OpenFDA for drug labels and regulatory data",
+              "TimeoutSeconds": 60,
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 3,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultPath": "$.parallel_results",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PipelineFailed",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "RankingAgent"
+    },
+
+    "RankingAgent": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-ranking",
+      "Comment": "Score and rank candidates using weighted formula (or SageMaker endpoint)",
+      "TimeoutSeconds": 120,
+      "HeartbeatSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PipelineFailed",
+          "ResultPath": "$.error"
+        }
+      ],
+      "ResultPath": "$.ranking_result",
+      "Next": "HypothesisAgent"
+    },
+
+    "HypothesisAgent": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-hypothesis",
+      "Comment": "Generate mechanistic hypotheses using Bedrock Claude Opus 4.6",
+      "TimeoutSeconds": 90,
+      "HeartbeatSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 3,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PipelineFailed",
+          "ResultPath": "$.error"
+        }
+      ],
+      "ResultPath": "$.hypothesis_result",
+      "Next": "SaveResults"
+    },
+
+    "SaveResults": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-save-results",
+      "Comment": "Save final results to DynamoDB and S3",
+      "TimeoutSeconds": 30,
+      "ResultPath": "$.save_result",
+      "Next": "PipelineSuccess"
+    },
+
+    "PipelineSuccess": {
+      "Type": "Succeed",
+      "Comment": "Pipeline completed successfully"
+    },
+
+    "PipelineFailed": {
+      "Type": "Fail",
+      "Error": "PipelineExecutionFailed",
+      "Cause": "One or more agents failed during execution"
+    }
+  }
+}

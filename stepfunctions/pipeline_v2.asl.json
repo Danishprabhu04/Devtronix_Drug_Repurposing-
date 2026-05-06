@@ -1,0 +1,213 @@
+{
+  "Comment": "DrugTrace V2 — KG Agent Orchestrated Pipeline with ElastiCache",
+  "StartAt": "KGAgent_Init",
+  "States": {
+    "KGAgent_Init": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-kg-init",
+      "Comment": "KG Agent initializes: normalizes query, creates ElastiCache session",
+      "TimeoutSeconds": 60,
+      "HeartbeatSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed", "Lambda.ServiceException"],
+          "IntervalSeconds": 3,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PipelineFailed",
+          "ResultPath": "$.error"
+        }
+      ],
+      "ResultPath": "$.kg_init",
+      "Next": "CheckCache"
+    },
+
+    "CheckCache": {
+      "Type": "Choice",
+      "Comment": "If cached result exists, skip pipeline",
+      "Choices": [
+        {
+          "Variable": "$.kg_init.cached",
+          "BooleanEquals": true,
+          "Next": "ReturnCached"
+        }
+      ],
+      "Default": "LiteratureAgent"
+    },
+
+    "ReturnCached": {
+      "Type": "Pass",
+      "Comment": "Return cached result directly",
+      "ResultPath": "$.final_output",
+      "Next": "PipelineSuccess"
+    },
+
+    "LiteratureAgent": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-literature-v2",
+      "Comment": "Gathers ALL data: PubMed, DisGeNET, OpenFDA, ChEMBL, OpenSearch, Neptune",
+      "InputPath": "$.kg_init",
+      "TimeoutSeconds": 180,
+      "HeartbeatSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PipelineFailed",
+          "ResultPath": "$.error"
+        }
+      ],
+      "ResultPath": "$.literature",
+      "Next": "ParallelScoring"
+    },
+
+    "ParallelScoring": {
+      "Type": "Parallel",
+      "Comment": "Hypothesis + Contradiction + Regulatory run in parallel on literature output",
+      "Branches": [
+        {
+          "StartAt": "HypothesisAgent",
+          "States": {
+            "HypothesisAgent": {
+              "Type": "Task",
+              "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-hypothesis-v2",
+              "Comment": "Generates mechanistic hypotheses using Bedrock + Guardrails",
+              "TimeoutSeconds": 90,
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 3,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "ContradictionAgent",
+          "States": {
+            "ContradictionAgent": {
+              "Type": "Task",
+              "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-contradiction-v2",
+              "Comment": "Checks safety signals, black-box warnings, contraindications",
+              "TimeoutSeconds": 60,
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 3,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "RegulatoryAgent",
+          "States": {
+            "RegulatoryAgent": {
+              "Type": "Task",
+              "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-regulatory-v2",
+              "Comment": "Checks FDA approval, clinical trial phases, regulatory history",
+              "TimeoutSeconds": 60,
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 3,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultPath": "$.parallel_results",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PipelineFailed",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "RankingAgent"
+    },
+
+    "RankingAgent": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-ranking-v2",
+      "Comment": "SageMaker endpoint scores all candidates from 3 parallel agents",
+      "TimeoutSeconds": 120,
+      "HeartbeatSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PipelineFailed",
+          "ResultPath": "$.error"
+        }
+      ],
+      "ResultPath": "$.ranking",
+      "Next": "KGAgent_Finalize"
+    },
+
+    "KGAgent_Finalize": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:388895253273:function:drugtrace-kg-finalize",
+      "Comment": "KG Agent reads all from ElastiCache, generates comprehensive user-friendly output",
+      "TimeoutSeconds": 120,
+      "HeartbeatSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 3,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PipelineFailed",
+          "ResultPath": "$.error"
+        }
+      ],
+      "ResultPath": "$.final_output",
+      "Next": "PipelineSuccess"
+    },
+
+    "PipelineSuccess": {
+      "Type": "Succeed",
+      "Comment": "Pipeline completed — output available in ElastiCache and DynamoDB"
+    },
+
+    "PipelineFailed": {
+      "Type": "Fail",
+      "Error": "PipelineExecutionFailed",
+      "Cause": "One or more agents failed during execution. Check CloudWatch logs."
+    }
+  }
+}
